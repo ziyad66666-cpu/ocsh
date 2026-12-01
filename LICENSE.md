@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 Auteur de ocsh
+Copyright (c) 2026 El Hendaoui Ziyad, Taha Bensouma, Ayoub Juan
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
