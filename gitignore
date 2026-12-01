@@ -1,0 +1,14 @@
+# Fichiers compilés
+*.o
+
+# Executable
+ocsh
+
+# Fichiers temporaires
+*.tmp
+*.swp
+*~
+
+# Fichiers de configuration d'IDE
+.vscode/
+.idea/
