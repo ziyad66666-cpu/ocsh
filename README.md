@@ -51,7 +51,7 @@
 ### Compilation
 ```bash
 gcc -Wall -Wextra -std=c11 -o ocsh ocsh.c
-```[cite: 1]
+```
 
 ### Exécution
 ```bash
