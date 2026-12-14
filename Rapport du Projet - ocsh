@@ -1,67 +1,110 @@
-Rapport de projet — ocsh
-Mini-shell développé en langage C
-Ce rapport présente l'approche de réalisation, les principales difficultés, les résultats obtenus et les liens entre le
-programme et les notions du cours de systèmes d'exploitation.
-1. Objectif et approche
-L'objectif est de réaliser un interpréteur de commandes simplifié capable de lire une ligne saisie par l'utilisateur, de
-la découper en éléments (mots et opérateurs), de construire une représentation des commandes, puis de lancer
-leur exécution. Le programme est organisé en étapes : analyse lexicale, analyse syntaxique, exécution et boucle
-principale.
-Le lexer (tokenize) reconnaît les mots, les guillemets et les opérateurs comme le tube « | », les redirections, « & »
-et « ; ». Le parseur (parse_pipeline) regroupe ensuite les mots dans des structures Cmd et Pipeline. Enfin, execute
-lance les processus et configure les entrées/sorties.
-2. Fonctionnalités réalisées
-Exécution : les commandes externes sont lancées avec fork(), puis execvp() remplace l'image du processus
-enfant par le programme demandé. Le parent attend la fin des commandes au moyen de waitpid().
-Pipelines : l'opérateur « | » permet de relier la sortie standard d'une commande à l'entrée standard de la suivante.
-Le programme utilise pipe() pour créer le tube et dup2() pour rediriger les descripteurs.
-Redirections : « < » ouvre un fichier en lecture, « > » crée ou tronque un fichier en écriture et « >> » ajoute à la
-fin. Les appels open(), dup2() et close() assurent cette configuration.
-Séquences et arrière-plan : « ; » sépare les commandes successives et « & » demande une exécution en
-arrière-plan. Le programme récupère périodiquement les processus terminés sans bloquer le shell avec waitpid(...,
-WNOHANG).
-Variables et builtins : le code développe « $VAR », « $? » et « ~ ». Il fournit les commandes internes cd, pwd,
-exit, export, unset et help. Les builtins qui doivent modifier l'état du shell, comme cd, sont exécutés dans le
-processus du shell lorsqu'ils sont seuls et sans redirection.
-3. Difficultés rencontrées
-La première difficulté est de distinguer les opérateurs des caractères qui se trouvent dans les guillemets. Par
-exemple, le point-virgule dans une chaîne entre guillemets ne doit pas séparer deux commandes. Le code suit
-donc l'état des guillemets lors du découpage des lignes et de la tokenisation.
-Une autre difficulté concerne les processus. Un changement de répertoire effectué dans un processus enfant ne
-modifierait pas le répertoire du shell parent. C'est pourquoi le builtin cd est exécuté directement dans le processus
-principal lorsqu'aucun pipeline ou arrière-plan n'est demandé.
-La gestion des tubes et des redirections nécessite également de fermer les descripteurs inutilisés. Une mauvaise
-fermeture peut empêcher la détection de fin de fichier ou bloquer une commande. Enfin, les processus en
-arrière-plan doivent être récupérés pour éviter qu'ils restent à l'état zombie.
-4. Résultats et tests
-Le code fourni contient les mécanismes nécessaires aux fonctionnalités annoncées dans son en-tête. Les
-commandes de test ci-dessous permettent de vérifier les principaux comportements dans un environnement
-Linux/POSIX :
-pwd
-help
-export TEST=bonjour
-echo "$TEST"
-echo '$TEST'
-echo ligne > fichier.txt
-echo suite >> fichier.txt
-cat < fichier.txt
-cat fichier.txt | wc -l
-sleep 2 &
-exit
-La compilation recommandée est : gcc -Wall -Wextra -std=c11 -o ocsh ocsh.c. Les tests doivent être
-exécutés sur la machine cible afin de confirmer le comportement dans son environnement. Ce rapport décrit les
-fonctionnalités présentes dans le code ; il ne prétend pas que chaque cas limite d'un shell POSIX est couvert.
-5. Liens avec le cours de systèmes d'exploitation
-Le projet met en application la notion de processus avec fork(), le lancement de programmes avec execvp() et la
-synchronisation avec waitpid(). Les descripteurs de fichiers et les redirections sont étudiés à travers open(), close()
-et dup2(). La communication entre processus est illustrée par pipe(). La gestion des interruptions est abordée avec
-les signaux SIGINT et SIGQUIT, configurés par sigaction() et signal().
-6. Limites et améliorations possibles
-Ce mini-shell reste volontairement plus simple que Bash. Il ne prend pas en charge toute la syntaxe POSIX :
-jokers, substitution de commandes, heredocs, groupes, contrôle complet des tâches et nombreuses combinaisons
-avancées. Des améliorations possibles seraient d'ajouter ces constructions progressivement, de renforcer la
-validation syntaxique et d'améliorer le suivi des processus en arrière-plan.
-Conclusion
-ocsh constitue une mise en pratique concrète des mécanismes fondamentaux d'un système d'exploitation. En
-construisant un interpréteur simplifié, le projet relie l'analyse d'une commande aux processus, aux tubes, aux
-fichiers, aux signaux et à l'environnement d'exécution.
+# Rapport de projet — ocsh
+## Mini-shell développé en langage C
+
+### 1. Introduction et objectif du projet
+
+L’objectif de ce projet est de développer un interpréteur de commandes simplifié appelé **ocsh**, en utilisant le langage C.
+
+Ce programme permet à l’utilisateur d’exécuter des commandes, de gérer les processus et d’utiliser plusieurs fonctionnalités inspirées du shell Linux.
+
+### 2. Environnement de développement
+
+- **Langage :** C
+- **Système d’exploitation :** Linux / Ubuntu
+- **Compilateur :** GCC
+- **Éditeur de texte :** Nano
+- **Bibliothèques utilisées :** stdio.h, stdlib.h, string.h, unistd.h, sys/wait.h et signal.h.
+
+### 3. Fonctionnalités réalisées
+
+Le mini-shell ocsh propose plusieurs fonctionnalités :
+
+**3.1. Exécution des commandes**
+
+Le programme permet d’exécuter des commandes externes comme `ls`, `pwd`, `cat`, `cp` et `mkdir`.
+
+**3.2. Commandes internes (Built-ins)**
+
+Plusieurs commandes internes ont été développées :
+
+- `go` : changer de répertoire.
+- `quit` : quitter le shell.
+- `pwd` : afficher le répertoire courant.
+- `say` : afficher un message.
+- `path` : afficher ou modifier le chemin de recherche des commandes.
+- `info` : afficher des informations.
+- `past` : afficher l’historique disponible.
+- `export` : définir une variable d’environnement.
+- `alias` : créer un alias.
+- `unalias` : supprimer un alias.
+- `osinfo` : afficher des informations sur le système.
+
+**3.3. Gestion des processus**
+
+Le programme utilise les fonctions `fork()`, `execvp()` et `waitpid()` pour créer et gérer les processus.
+
+**3.4. Redirections**
+
+Le shell prend en charge plusieurs types de redirections :
+
+- `<` : redirection de l’entrée standard.
+- `>` : redirection de la sortie avec écrasement.
+- `>>` : redirection de la sortie en mode ajout.
+
+**3.5. Pipes**
+
+Le programme permet de relier plusieurs commandes avec les opérateurs `|` et `->`.
+
+**3.6. Exécution en arrière-plan**
+
+L’opérateur `&` permet de lancer une commande en arrière-plan sans attendre sa terminaison.
+
+**3.7. Variables d’environnement**
+
+Le shell permet d’utiliser des variables avec `$VAR`, `${VAR}`, ainsi que les variables spéciales `$?` et `$!`.
+
+**3.8. Fichier de configuration**
+
+Le programme peut charger des commandes et des configurations depuis le fichier `.ocshrc`.
+
+**3.9. Mode script**
+
+Le shell peut également exécuter des commandes à partir d’un fichier script.
+
+### 4. Difficultés rencontrées
+
+Pendant la réalisation du projet, plusieurs difficultés ont été rencontrées :
+
+- La séparation correcte des commandes et des arguments.
+- La gestion des processus avec `fork()` et `execvp()`.
+- La mise en place des redirections.
+- La communication entre les processus avec les pipes.
+- La gestion des signaux et des processus en arrière-plan.
+- La gestion des variables et des alias.
+
+Ces difficultés ont été résolues progressivement grâce aux tests et à la correction du code.
+
+### 5. Tests réalisés
+
+Plusieurs tests ont été effectués pour vérifier le fonctionnement du programme :
+
+- Exécution de commandes simples.
+- Utilisation des commandes internes.
+- Création et utilisation des alias.
+- Redirection de l’entrée et de la sortie.
+- Exécution de plusieurs commandes avec les pipes.
+- Exécution de commandes en arrière-plan.
+- Utilisation des variables d’environnement.
+- Exécution d’un fichier script.
+
+### 6. Limites du projet
+
+Le projet ne reproduit pas toutes les fonctionnalités d’un shell Linux complet. Certaines fonctionnalités avancées ne sont pas encore implémentées, notamment les structures conditionnelles, les boucles, la substitution de commandes et la gestion complète des tâches avec `jobs`, `fg` et `bg`.
+
+### 7. Conclusion
+
+Ce projet nous a permis de mieux comprendre le fonctionnement d’un interpréteur de commandes et les principales notions du système d’exploitation.
+
+Nous avons appris à manipuler les processus, les signaux, les redirections, les pipes et les variables d’environnement en langage C.
+
+La réalisation de **ocsh** représente une application pratique des notions étudiées dans le cours des systèmes d’exploitation.
