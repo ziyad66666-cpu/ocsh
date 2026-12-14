@@ -1,0 +1,350 @@
+#define _POSIX_C_SOURCE 200809L
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define MAX_LINE 4096
+#define MAX_ARGS 128
+#define MAX_CMDS 32
+#define MAX_HISTORY 200
+#define MAX_ALIASES 64
+#define MAX_VARS 128
+
+typedef struct { char *name, *value; } Pair;
+typedef struct { char *argv[MAX_ARGS]; int argc; char *in, *out; int append; } Command;
+
+static Pair aliases[MAX_ALIASES], vars[MAX_VARS];
+static int alias_count, var_count, history_count, last_status;
+static char *history[MAX_HISTORY];
+static pid_t last_bg = -1;
+static volatile sig_atomic_t child_changed = 0;
+
+static void on_sigchld(int sig) { (void)sig; child_changed = 1; }
+
+static void reap_children(void) {
+    int status; pid_t p;
+    while ((p = waitpid(-1, &status, WNOHANG)) > 0)
+        fprintf(stderr, "[processus %ld terminé]\n", (long)p);
+    child_changed = 0;
+}
+
+static char *get_value(const char *name) {
+    for (int i = 0; i < var_count; i++)
+        if (!strcmp(vars[i].name, name)) return vars[i].value;
+    return getenv(name);
+}
+
+static void set_value(const char *name, const char *value) {
+    for (int i = 0; i < var_count; i++) {
+        if (!strcmp(vars[i].name, name)) {
+            free(vars[i].value); vars[i].value = strdup(value); return;
+        }
+    }
+    if (var_count < MAX_VARS) {
+        vars[var_count].name = strdup(name);
+        vars[var_count++].value = strdup(value);
+    }
+}
+
+static void add_history(const char *line) {
+    if (!*line) return;
+    if (history_count == MAX_HISTORY) {
+        free(history[0]);
+        memmove(history, history + 1, sizeof(char *) * (MAX_HISTORY - 1));
+        history_count--;
+    }
+    history[history_count++] = strdup(line);
+}
+
+static int find_alias(const char *name) {
+    for (int i = 0; i < alias_count; i++)
+        if (!strcmp(aliases[i].name, name)) return i;
+    return -1;
+}
+
+static void set_alias(const char *name, const char *value) {
+    int i = find_alias(name);
+    if (i < 0 && alias_count < MAX_ALIASES) i = alias_count++;
+    if (i >= 0) {
+        if (aliases[i].name) free(aliases[i].name);
+        if (aliases[i].value) free(aliases[i].value);
+        aliases[i].name = strdup(name);
+        aliases[i].value = strdup(value);
+    }
+}
+
+static char *expand_word(const char *src) {
+    size_t cap = strlen(src) * 4 + 128, n = 0;
+    char *out = calloc(cap, 1);
+    for (size_t i = 0; src[i];) {
+        if (src[i] == '$') {
+            i++;
+            if (src[i] == '?') {
+                char b[32]; snprintf(b, sizeof b, "%d", last_status);
+                size_t l = strlen(b); if (n + l + 1 >= cap) break;
+                memcpy(out+n, b, l); n += l; i++; continue;
+            }
+            if (src[i] == '!') {
+                char b[32]; snprintf(b, sizeof b, "%ld", (long)last_bg);
+                size_t l = strlen(b); if (n + l + 1 >= cap) break;
+                memcpy(out+n, b, l); n += l; i++; continue;
+            }
+            int brace = src[i] == '{'; if (brace) i++;
+            size_t start = i;
+            while (isalnum((unsigned char)src[i]) || src[i] == '_') i++;
+            size_t l = i - start;
+            char name[256] = {0};
+            if (l >= sizeof name) l = sizeof name - 1;
+            memcpy(name, src + start, l);
+            if (brace && src[i] == '}') i++;
+            const char *v = l ? get_value(name) : "$";
+            if (!v) v = "";
+            size_t vl = strlen(v); if (n + vl + 1 >= cap) break;
+            memcpy(out+n, v, vl); n += vl;
+        } else {
+            if (n + 2 >= cap) break;
+            out[n++] = src[i++];
+        }
+    }
+    out[n] = '\0'; return out;
+}
+
+/* Découpage simple : guillemets, espaces et opérateurs du mini-shell. */
+static int tokenize(const char *line, char *tokens[], int limit) {
+    int count = 0; size_t i = 0, len = strlen(line);
+    while (i < len) {
+        while (i < len && isspace((unsigned char)line[i])) i++;
+        if (i >= len || line[i] == '#') break;
+        if (count >= limit) break;
+        if (line[i] == '>' && line[i+1] == '>') {
+            tokens[count++] = strdup(">>"); i += 2; continue;
+        }
+        if ((line[i] == '-' && line[i+1] == '>') ||
+            (line[i] == '|' ) || line[i] == '>' || line[i] == '<' ||
+            line[i] == '&' || line[i] == ';' ) {
+            char t[3] = {line[i], 0, 0};
+            if (line[i] == '-' && line[i+1] == '>') { t[0]='-'; t[1]='>'; i+=2; }
+            else i++;
+            tokens[count++] = strdup(t); continue;
+        }
+        char word[MAX_LINE]; size_t n = 0; char quote = 0;
+        while (i < len) {
+            char c = line[i];
+            if (quote) {
+                if (c == quote) { quote = 0; i++; }
+                else if (c == '\\' && line[i+1]) { i++; word[n++] = line[i++]; }
+                else { word[n++] = c; i++; }
+            } else {
+                if (c == '\'' || c == '"') { quote = c; i++; }
+                else if (isspace((unsigned char)c) || c == '|' || c == '>' ||
+                         c == '<' || c == '&' || c == ';') break;
+                else if (c == '\\' && line[i+1]) { i++; word[n++] = line[i++]; }
+                else word[n++] = line[i++];
+            }
+            if (n >= sizeof(word)-2) break;
+        }
+        word[n] = '\0';
+        if (n) tokens[count++] = expand_word(word);
+        else if (quote) { fprintf(stderr, "Guillemets non fermés\n"); break; }
+    }
+    return count;
+}
+
+static void free_tokens(char *t[], int n) { for (int i=0;i<n;i++) free(t[i]); }
+
+static int parse_commands(char *tokens[], int nt, Command cmds[], int *background) {
+    int nc = 0; *background = 0;
+    memset(cmds, 0, sizeof(Command) * MAX_CMDS);
+    nc = 1;
+    for (int i=0; i<nt; i++) {
+        if (!strcmp(tokens[i], "&") && i == nt-1) { *background = 1; continue; }
+        if (!strcmp(tokens[i], "|") || !strcmp(tokens[i], "->")) {
+            if (nc >= MAX_CMDS) return -1;
+            nc++; continue;
+        }
+        Command *c = &cmds[nc-1];
+        if (!strcmp(tokens[i], ">") || !strcmp(tokens[i], ">>") || !strcmp(tokens[i], "<")) {
+            if (++i >= nt) { fprintf(stderr, "Fichier manquant après redirection\n"); return -1; }
+            if (!strcmp(tokens[i-1], "<")) c->in = tokens[i];
+            else { c->out = tokens[i]; c->append = !strcmp(tokens[i-1], ">>"); }
+        } else {
+            if (c->argc >= MAX_ARGS-1) return -1;
+            c->argv[c->argc++] = tokens[i];
+        }
+    }
+    for (int i=0;i<nc;i++) if (!cmds[i].argc) {
+        fprintf(stderr, "Commande vide dans le pipeline\n"); return -1;
+    }
+    return nc;
+}
+
+static int builtin(const char *s) {
+    const char *names[] = {"go","quit","pwd","say","path","info","past","export","alias","unalias","osinfo",NULL};
+    for (int i=0; names[i]; i++) if (!strcmp(s,names[i])) return 1;
+    return 0;
+}
+
+static int run_builtin(Command *c) {
+    char **a = c->argv; int n = c->argc;
+    if (!strcmp(a[0],"go")) {
+        const char *dir = n > 1 ? a[1] : getenv("HOME");
+        if (!dir) dir = "/";
+        if (chdir(dir) < 0) perror("go");
+    } else if (!strcmp(a[0],"quit")) {
+        exit(n > 1 ? atoi(a[1]) : 0);
+    } else if (!strcmp(a[0],"pwd")) {
+        char b[4096]; if (getcwd(b,sizeof b)) puts(b); else perror("pwd");
+    } else if (!strcmp(a[0],"say")) {
+        for (int i=1;i<n;i++) printf("%s%s",a[i],i+1<n?" ":"");
+        putchar('\n');
+    } else if (!strcmp(a[0],"path")) {
+        if (n == 1) puts(getenv("PATH") ? getenv("PATH") : "");
+        else {
+            size_t z=1; for(int i=1;i<n;i++) z+=strlen(a[i])+1;
+            char *p=calloc(z,1);
+            for(int i=1;i<n;i++){ if(i>1)strcat(p,":"); strcat(p,a[i]); }
+            setenv("PATH",p,1); free(p);
+        }
+    } else if (!strcmp(a[0],"info") || !strcmp(a[0],"osinfo")) {
+        puts("Systèmes d’Exploitation -- UIR/ESIN");
+    } else if (!strcmp(a[0],"past")) {
+        for (int i=0;i<history_count;i++) printf("%d  %s\n",i+1,history[i]);
+    } else if (!strcmp(a[0],"export")) {
+        if (n < 2) { fprintf(stderr,"Usage: export NOM=valeur\n"); return 1; }
+        char *eq=strchr(a[1],'=');
+        if (!eq) { const char *v=get_value(a[1]); if(v) setenv(a[1],v,1); }
+        else {
+            *eq='\0'; set_value(a[1],eq+1); setenv(a[1],eq+1,1); *eq='=';
+        }
+    } else if (!strcmp(a[0],"alias")) {
+        if (n == 1) for(int i=0;i<alias_count;i++) printf("%s='%s'\n",aliases[i].name,aliases[i].value);
+        else {
+            char *eq=strchr(a[1],'=');
+            if (!eq) { int k=find_alias(a[1]); if(k>=0)printf("%s='%s'\n",aliases[k].name,aliases[k].value); }
+            else { *eq='\0'; set_alias(a[1],eq+1); *eq='='; }
+        }
+    } else if (!strcmp(a[0],"unalias")) {
+        if(n>1){int k=find_alias(a[1]); if(k>=0){free(aliases[k].name);free(aliases[k].value);aliases[k]=aliases[--alias_count];}}
+    }
+    return 0;
+}
+
+static char *alias_expand_line(const char *line) {
+    char *copy=strdup(line), *p=copy;
+    while(isspace((unsigned char)*p))p++;
+    char name[256]; size_t i=0;
+    while(p[i] && !isspace((unsigned char)p[i]) && p[i]!='|' && p[i]!='>') { if(i<255)name[i]=p[i]; i++; }
+    name[i<255?i:255]='\0';
+    int k=find_alias(name);
+    if(k<0 || !*name) return copy;
+    size_t len=strlen(aliases[k].value)+strlen(p+i)+2;
+    char *out=malloc(len); snprintf(out,len,"%s%s",aliases[k].value,p+i);
+    free(copy); return out;
+}
+
+static int execute_line(const char *input);
+
+static int execute_pipeline(Command cmds[], int nc, int bg) {
+    int pipes[MAX_CMDS-1][2]; pid_t pids[MAX_CMDS];
+    for(int i=0;i<nc-1;i++) if(pipe(pipes[i])<0){perror("pipe");return 1;}
+    for(int i=0;i<nc;i++){
+        /* Un builtin seul doit s'exécuter dans le shell parent (go/export). */
+        if(nc==1 && !bg && builtin(cmds[i].argv[0])){
+            int savein=dup(STDIN_FILENO), saveout=dup(STDOUT_FILENO);
+            if(cmds[i].in){int fd=open(cmds[i].in,O_RDONLY);if(fd<0)perror(cmds[i].in);else{dup2(fd,0);close(fd);}}
+            if(cmds[i].out){int fd=open(cmds[i].out,O_WRONLY|O_CREAT|(cmds[i].append?O_APPEND:O_TRUNC),0644);if(fd<0)perror(cmds[i].out);else{dup2(fd,1);close(fd);}}
+            int r=run_builtin(&cmds[i]); fflush(stdout);
+            dup2(savein,0);dup2(saveout,1);close(savein);close(saveout);
+            for(int j=0;j<nc-1;j++){close(pipes[j][0]);close(pipes[j][1]);}
+            return r;
+        }
+        pid_t pid=fork();
+        if(pid<0){perror("fork");return 1;}
+        if(pid==0){
+            signal(SIGINT,SIG_DFL); signal(SIGCHLD,SIG_DFL);
+            if(i>0)dup2(pipes[i-1][0],STDIN_FILENO);
+            if(i<nc-1)dup2(pipes[i][1],STDOUT_FILENO);
+            for(int j=0;j<nc-1;j++){close(pipes[j][0]);close(pipes[j][1]);}
+            if(cmds[i].in){int fd=open(cmds[i].in,O_RDONLY);if(fd<0){perror(cmds[i].in);_exit(1);}dup2(fd,0);close(fd);}
+            if(cmds[i].out){int fd=open(cmds[i].out,O_WRONLY|O_CREAT|(cmds[i].append?O_APPEND:O_TRUNC),0644);if(fd<0){perror(cmds[i].out);_exit(1);}dup2(fd,1);close(fd);}
+            if(builtin(cmds[i].argv[0])) { int r=run_builtin(&cmds[i]); fflush(NULL); _exit(r); }
+            execvp(cmds[i].argv[0],cmds[i].argv);
+            fprintf(stderr,"%s: commande introuvable ou erreur d'exécution: %s\n",cmds[i].argv[0],strerror(errno));
+            _exit(errno==ENOENT?127:126);
+        }
+        pids[i]=pid;
+    }
+    for(int j=0;j<nc-1;j++){close(pipes[j][0]);close(pipes[j][1]);}
+    if(bg){last_bg=pids[nc-1];printf("[%ld]\n",(long)last_bg);return 0;}
+    int status=0;
+    for(int i=0;i<nc;i++){int st; if(waitpid(pids[i],&st,0)>=0 && i==nc-1)status=WIFEXITED(st)?WEXITSTATUS(st):128+WTERMSIG(st);}
+    return status;
+}
+
+static int execute_line(const char *input) {
+    char *expanded=alias_expand_line(input);
+    char *tokens[MAX_ARGS*2]; int nt=tokenize(expanded,tokens,MAX_ARGS*2);
+    free(expanded);
+    if(!nt){free_tokens(tokens,nt);return 0;}
+    Command cmds[MAX_CMDS]; int bg=0;
+    int nc=parse_commands(tokens,nt,cmds,&bg);
+    int result=nc<0?2:execute_pipeline(cmds,nc,bg);
+    free_tokens(tokens,nt); return result;
+}
+
+static void load_rc(void) {
+    const char *home=getenv("HOME"); if(!home)return;
+    char path[4096]; snprintf(path,sizeof path,"%s/.ocshrc",home);
+    FILE *f=fopen(path,"r"); if(!f)return;
+    char *line=NULL; size_t cap=0;
+    while(getline(&line,&cap,f)>0) execute_line(line);
+    free(line); fclose(f);
+}
+
+static int run_script(const char *file) {
+    FILE *f=fopen(file,"r"); if(!f){perror(file);return 1;}
+    char *line=NULL; size_t cap=0; int result=0;
+    while(getline(&line,&cap,f)>0){
+        char *p=line; while(isspace((unsigned char)*p))p++;
+        if(!*p || *p=='#')continue;
+        result=execute_line(p);
+    }
+    free(line);fclose(f);return result;
+}
+
+int main(int argc,char **argv) {
+    struct sigaction sa; memset(&sa,0,sizeof sa);
+    sa.sa_handler=on_sigchld; sigemptyset(&sa.sa_mask); sa.sa_flags=SA_RESTART|SA_NOCLDSTOP;
+    sigaction(SIGCHLD,&sa,NULL);
+    signal(SIGINT,SIG_IGN);
+    set_alias("list", "ls");
+    set_alias("show", "cat");
+    set_alias("copy", "cp");
+    set_alias("move", "mv");
+    set_alias("del", "rm");
+    set_alias("newdir", "mkdir");
+    set_alias("newfile", "touch");
+    load_rc();
+    if(argc>1)return run_script(argv[1]);
+    char *line=NULL; size_t cap=0;
+    while(1){
+        if(child_changed)reap_children();
+        printf("ocsh> ");fflush(stdout);
+        ssize_t n=getline(&line,&cap,stdin);
+        if(n<0){putchar('\n');break;}
+        if(n && line[n-1]=='\n')line[n-1]='\0';
+        if(!*line)continue;
+        add_history(line);
+        last_status=execute_line(line);
+    }
+    free(line);
+    for(int i=0;i<history_count;i++)free(history[i]);
+    return 0;
+}
